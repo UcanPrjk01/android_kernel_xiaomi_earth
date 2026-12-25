@@ -1,1 +1,254 @@
-t
+
+name: Build Earth Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      select_device:
+        description: 'Select device'
+        required: true
+        type: choice
+        options:
+          - earth
+        default: earth
+
+jobs:
+  build:
+    name: Build Kernel - ${{ github.event.inputs.select_device }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    env:
+      DEVICE: ${{ github.event.inputs.select_device }}
+      ARCH: arm64
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      KBUILD_BUILD_USER: GitHub
+      KBUILD_BUILD_HOST: Earth-Builder
+
+    steps:
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Maximize Build Space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          remove-dotnet: true
+          remove-android: true
+          remove-haskell: true
+          remove-codeql: true
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            bc \
+            bison \
+            build-essential \
+            ccache \
+            curl \
+            flex \
+            git \
+            git-lfs \
+            wget \
+            zip \
+            unzip \
+            libssl-dev \
+            libelf-dev \
+            libncurses-dev \
+            libncurses6 \
+            python3 \
+            python-is-python3 \
+            rsync \
+            lz4 \
+            zstd \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi
+
+          mkdir -p "$GITHUB_WORKSPACE/kernel_workspace"
+
+      - name: Setup Swap 10GB
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 10
+
+      - name: Set Build Time
+        run: |
+          echo "BUILD_TIME=$(date -u +'%Y%m%d-%H%M')" >> "$GITHUB_ENV"
+
+      - name: Download Google Clang
+        run: |
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          git clone --depth=1 \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+            clang
+
+          CLANG_BIN=$(find clang -type f \
+            -path '*/bin/clang' | head -n 1)
+
+          if [ -z "$CLANG_BIN" ]; then
+            echo "Clang not found!"
+            exit 1
+          fi
+
+          CLANG_BIN_DIR=$(dirname "$CLANG_BIN")
+
+          echo "CLANG_PATH=$GITHUB_WORKSPACE/kernel_workspace/$CLANG_BIN_DIR" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/kernel_workspace/$CLANG_BIN_DIR" >> "$GITHUB_PATH"
+
+          "$CLANG_BIN" --version
+
+      - name: Check Defconfig
+        run: |
+          if [ ! -f "arch/arm64/configs/${DEVICE}_defconfig" ]; then
+            echo "${DEVICE}_defconfig not found!"
+            exit 1
+          fi
+
+      - name: Configure Kernel
+        run: |
+          make O=out ARCH=arm64 earth_defconfig
+
+          scripts/config --file out/.config \
+            --enable LTO \
+            --enable LTO_CLANG \
+            --enable THINLTO
+
+          make O=out ARCH=arm64 olddefconfig
+
+          echo "===== LTO CONFIGURATION ====="
+          grep -E 'CONFIG_(LTO|LTO_CLANG|THINLTO)' out/.config || true
+
+          if ! grep -q '^CONFIG_THINLTO=y' out/.config; then
+            echo "ThinLTO is not enabled or unsupported!"
+            exit 1
+          fi
+
+      - name: Setup Ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: earth-kernel-clang-lto
+          max-size: 5G
+
+      - name: Build Kernel
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export CC="ccache clang"
+          export KBUILD_BUILD_USER=GitHub
+          export KBUILD_BUILD_HOST=Earth-Builder
+          export KBUILD_BUILD_VERSION=1
+
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            CC="ccache clang" \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz-dtb
+
+      - name: Check Kernel Image
+        run: |
+          IMAGE="out/arch/arm64/boot/Image.gz-dtb"
+
+          if [ ! -f "$IMAGE" ]; then
+            IMAGE="out/arch/arm64/boot/Image.gz"
+          fi
+
+          if [ ! -f "$IMAGE" ]; then
+            IMAGE="out/arch/arm64/boot/Image"
+          fi
+
+          if [ ! -s "$IMAGE" ]; then
+            echo "Kernel image not found!"
+            exit 1
+          fi
+
+          echo "KERNEL_IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+          echo "Kernel image successfully generated:"
+          ls -lh "$IMAGE"
+
+      - name: Download AnyKernel3
+        run: |
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          git clone --depth=1 \
+            https://github.com/osm0sis/AnyKernel3.git \
+            AnyKernel3
+
+          if [ ! -f AnyKernel3/anykernel.sh ]; then
+            echo "AnyKernel3 not found!"
+            exit 1
+          fi
+
+      - name: Configure AnyKernel3
+        run: |
+          cd "$GITHUB_WORKSPACE/kernel_workspace/AnyKernel3"
+
+          if ! grep -q 'earth' anykernel.sh; then
+            echo "WARNING: Verify AnyKernel3 device configuration for earth."
+          fi
+
+      - name: Package Flashable ZIP
+        run: |
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          cp "$GITHUB_WORKSPACE/$KERNEL_IMAGE" \
+            AnyKernel3/
+
+          cd AnyKernel3
+
+          rm -f ./*.zip
+
+          zip -r9 \
+            "../Earth-Kernel-${BUILD_TIME}.zip" \
+            . \
+            -x ".git/*" \
+            -x "README.md"
+
+          cd ..
+
+          test -s "Earth-Kernel-${BUILD_TIME}.zip"
+
+          echo "Flashable ZIP created:"
+          ls -lh "Earth-Kernel-${BUILD_TIME}.zip"
+
+          echo "ZIP_NAME=Earth-Kernel-${BUILD_TIME}.zip" >> "$GITHUB_ENV"
+
+      - name: Upload AnyKernel3 ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Earth-Kernel-Flashable-${{ github.run_number }}
+          path: kernel_workspace/${{ env.ZIP_NAME }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Kernel Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: Earth-Kernel-Image-${{ github.run_number }}
+          path: ${{ env.KERNEL_IMAGE }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Build Summary
+        if: success()
+        run: |
+          echo "## Earth Kernel Build Successful" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Device: earth" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Compiler: Google Clang" >> "$GITHUB_STEP_SUMMARY"
+          echo "- LTO: ThinLTO (if verified enabled)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Kernel: $KERNEL_IMAGE" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Package: $ZIP_NAME" >> "$GITHUB_STEP_SUMMARY"
+
